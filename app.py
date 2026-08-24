@@ -121,7 +121,12 @@ if buscar_btn:
             El mercado objetivo es: {contexto}.
             Audiencia objetivo preferente: {audiencia_objetivo}.
             Formato preferente: {tipo_formato}.
-            
+      
+            REGLAS ESTRICTAS PARA 'long_tail_keyword':
+            1. Longitud: Debe tener entre 3 y 5 palabras (máximo 6). Evita frases de 8 o más palabras.
+            2. Una sola condición principal: NO mezcles múltiples enfermedades o síntomas en la misma frase (ej. elige 'perimenopause' o 'hashimoto', no las amontones todas juntas).
+            3. Intención de búsqueda real: Debe sonar exactamente como lo escribiría un comprador en la barra de búsqueda de Amazon (ej. combinando problema + público o formato), evitando terminología puramente clínica o poética.
+
             No me des ideas genéricas. Busca intersecciones de alta demanda y baja competencia cruzando el problema de salud con la audiencia y el formato indicados.
             Genera {cantidad} ideas de micro-nichos.
             
