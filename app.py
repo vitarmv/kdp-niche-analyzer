@@ -343,7 +343,7 @@ with st.sidebar:
         st.stop()
 
     try:
-        client = genai.Client(api_key=api_key_gemini)
+        client = genai.Client(api_key=api_key_gemini, http_options=types.HttpOptions(api_version="v1beta"))
         modelos_disponibles = [
             m.name
             for m in client.models.list()
@@ -483,7 +483,7 @@ with tab1:
                 f"🧠 Analizando {len(top_candidates)} búsquedas reales con {modelo_seleccionado}..."
             ):
                 try:
-                    client = genai.Client(api_key=api_key_gemini)
+                    client = genai.Client(api_key=api_key_gemini, http_options=types.HttpOptions(api_version="v1beta"))
                     prompt = f"""
 Actúa como un estratega senior de Amazon KDP orientado a datos reales.
 Acabamos de extraer del autocompletado REAL de {market_cfg['contexto']} (departamento Books) la siguiente lista de búsquedas reales de compradores para el macro-nicho "{macro_nicho}":
@@ -661,7 +661,7 @@ with tab2:
     if st.button("🔎 Investigar Competencia Real con Google Search", type="primary"):
         with st.spinner(f"🌐 Buscando libros reales y reseñas para '{kw_investigar}'..."):
             try:
-                client = genai.Client(api_key=api_key_gemini)
+                client = genai.Client(api_key=api_key_gemini, http_options=types.HttpOptions(api_version="v1beta"))
                 prompt_live = f"""
 Actúa como un investigador editorial de Amazon KDP.
 Usa Google Search para investigar en tiempo real el mercado de libros en {market_cfg['contexto']} para la palabra clave exacta: "{kw_investigar}".
@@ -770,7 +770,7 @@ with tab3:
                 )
                 with st.spinner("🧠 Analizando patrones ganadores y brechas reales..."):
                     try:
-                        client = genai.Client(api_key=api_key_gemini)
+                        client = genai.Client(api_key=api_key_gemini, http_options=types.HttpOptions(api_version="v1beta"))
                         prompt_comp = f"""
 Actúa como un consultor experto en posicionamiento SEO y lanzamientos en Amazon KDP ({market_cfg['contexto']}).
 Idioma de los metadatos del libro: {market_cfg['idioma']}. Explicaciones en español.
@@ -928,7 +928,7 @@ Genera un plan accionable con:
                         top_gold = df_gold[[col_kw, col_vol, col_comp, "ratio_oportunidad"]].head(80).to_dict(orient="records")
                         with st.spinner("🧠 Limpiando ruido/copyright y armando estructura KDP..."):
                             try:
-                                client = genai.Client(api_key=api_key_gemini)
+                                client = genai.Client(api_key=api_key_gemini, http_options=types.HttpOptions(api_version="v1beta"))
                                 prompt_csv = f"""
 Actúa como un especialista en Amazon KDP y Amazon Ads ({market_cfg['contexto']}).
 Aquí tienes las keywords filtradas con datos reales (Volumen >= {min_vol}, Competidores <= {max_comp}):
