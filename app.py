@@ -46,6 +46,7 @@ MARKETS = {
     "🇺🇸 Estados Unidos (Amazon.com - Inglés)": {
         "mid": "ATVPDKIKX0DER",
         "domain": "amazon.com",
+        "lop": "en_US",
         "idioma": "INGLÉS",
         "lang_code": "en",
         "contexto": "Amazon.com (Mercado US)",
@@ -73,6 +74,7 @@ MARKETS = {
     "🇪🇸 España (Amazon.es - Español)": {
         "mid": "A1RKKUPIHCS9HS",
         "domain": "amazon.es",
+        "lop": "es_ES",
         "idioma": "ESPAÑOL",
         "lang_code": "es",
         "contexto": "Amazon.es (Mercado España)",
@@ -98,6 +100,7 @@ MARKETS = {
     "🇲🇽 México (Amazon.com.mx - Español)": {
         "mid": "A1AM78C64UM0Y8",
         "domain": "amazon.com.mx",
+        "lop": "es_MX",
         "idioma": "ESPAÑOL",
         "lang_code": "es",
         "contexto": "Amazon.com.mx (Mercado México)",
@@ -137,39 +140,78 @@ STOPWORDS_ES = {
 # ==============================================================================
 # FUNCIONES AUXILIARES: AUTOCOMPLETADO AMAZON BOOKS
 # ==============================================================================
-def fetch_amazon_suggestions(prefix: str, mid: str, alias: str = "stripbooks") -> list[str]:
-    """Consulta el endpoint público de autocompletado de Amazon en Books."""
+def fetch_amazon_suggestions(
+    prefix: str,
+    mid: str,
+    domain: str = "amazon.com",
+    lop: str = "en_US",
+    alias: str = "stripbooks",
+) -> list[str]:
+    """Consulta el autocompletado de escritorio de Amazon Books (hasta 10 resultados)."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Accept-Language": f"{lop.replace('_', '-')},{lop.split('_')[0]};q=0.9",
+        "Origin": f"https://www.{domain}",
+        "Referer": f"https://www.{domain}/",
+    }
+
+    # Endpoint principal moderno (emulando barra de escritorio completa)
     params = urllib.parse.urlencode(
         {
             "mid": mid,
             "alias": alias,
             "prefix": prefix,
-            "limit": 10,
+            "limit": 11,
+            "fb": 1,
+            "suggestion-type": "KEYWORD",
+            "page-type": "Search",
+            "lop": lop,
+            "site-variant": "desktop",
+            "client-info": "amazon-search-ui",
             "event": "onKeyPress",
         }
     )
     url = f"https://completion.amazon.com/api/2017/suggestions?{params}"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/129.0.0.0 Safari/537.36"
-            ),
-            "Accept": "application/json",
-        },
-    )
+    results: list[str] = []
     try:
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            return [
+            results = [
                 item.get("value", "").strip()
                 for item in data.get("suggestions", [])
                 if item.get("value")
             ]
     except Exception:
-        return []
+        results = []
+
+    # Fallback al endpoint clásico si devolvió 0 o 1 sola sugerencia
+    if len(results) <= 1:
+        try:
+            fallback_params = urllib.parse.urlencode(
+                {
+                    "mkt": 1 if domain == "amazon.com" else 44551,
+                    "search-alias": alias,
+                    "q": prefix,
+                }
+            )
+            fb_url = f"https://completion.amazon.com/search/complete?{fallback_params}"
+            req_fb = urllib.request.Request(fb_url, headers=headers)
+            with urllib.request.urlopen(req_fb, timeout=8) as resp_fb:
+                fb_data = json.loads(resp_fb.read().decode("utf-8", errors="ignore"))
+                if isinstance(fb_data, list) and len(fb_data) >= 2 and isinstance(fb_data[1], list):
+                    fb_list = [str(x).strip() for x in fb_data[1] if str(x).strip()]
+                    if len(fb_list) > len(results):
+                        results = fb_list
+        except Exception:
+            pass
+
+    return results[:10]
 
 
 def mine_amazon_books_keywords(
@@ -179,7 +221,7 @@ def mine_amazon_books_keywords(
 ) -> pd.DataFrame:
     """Ejecuta un barrido paralelo de sugerencias reales en Amazon Books."""
     seed_clean = seed.strip()
-    prefixes = [seed_clean]
+    prefixes = [seed_clean, f"{seed_clean} "]
 
     # Modificadores de intención de compra
     for mod in market_cfg["modifiers"]:
@@ -194,9 +236,16 @@ def mine_amazon_books_keywords(
     prefixes = list(dict.fromkeys(prefixes))
 
     scores: dict[str, dict] = {}
-    with ThreadPoolExecutor(max_workers=8) as executor:
+    # 5 hilos paralelos para equilibrar velocidad sin disparar recortes de IP
+    with ThreadPoolExecutor(max_workers=5) as executor:
         future_map = {
-            executor.submit(fetch_amazon_suggestions, pref, market_cfg["mid"]): pref
+            executor.submit(
+                fetch_amazon_suggestions,
+                pref,
+                market_cfg["mid"],
+                market_cfg["domain"],
+                market_cfg.get("lop", "en_US"),
+            ): pref
             for pref in prefixes
         }
         for fut in as_completed(future_map):
@@ -206,7 +255,6 @@ def mine_amazon_books_keywords(
                 kw_norm = kw.lower().strip()
                 if not kw_norm:
                     continue
-                # Más peso a las primeras posiciones del desplegable (mayor tracción)
                 rank_weight = max(1, 11 - rank)
                 if kw_norm not in scores:
                     scores[kw_norm] = {
@@ -235,6 +283,227 @@ def mine_amazon_books_keywords(
         ascending=[False, False, True],
     ).reset_index(drop=True)
     return df
+
+
+def _parse_int_clean(val: str) -> int | None:
+    digits = re.sub(r"[^0-9]", "", str(val))
+    return int(digits) if digits else None
+
+
+def parse_amazon_page1_text(raw_text: str) -> dict:
+    """Extrae métricas clave de Página 1 pegada desde Amazon + Titans Quick View."""
+    # 1. Total de resultados
+    total_results = None
+    res_patterns = [
+        r"Total Results\s+([0-9,\.]+)",
+        r"of\s+(?:over\s+)?([0-9,\.]+)\s+results",
+        r"de\s+(?:más\s+de\s+)?([0-9,\.]+)\s+resultados",
+    ]
+    for pat in res_patterns:
+        m = re.search(pat, raw_text, flags=re.IGNORECASE)
+        if m:
+            total_results = _parse_int_clean(m.group(1))
+            break
+
+    # 2. BSR principales (Books / Kindle Store / Libros), evitando subcategorías
+    bsr_matches = []
+    # Formato Titans superior: "Books #125,805" o "Kindle Store #258,477"
+    for m in re.finditer(
+        r"(?:Books|Kindle Store|Libros|Tienda Kindle)\s*#\s*([0-9,\.]+)",
+        raw_text,
+        flags=re.IGNORECASE,
+    ):
+        num = _parse_int_clean(m.group(1))
+        if num and num >= 1:
+            bsr_matches.append(num)
+
+    # Formato caja inferior Titans: "#125,805 in Books (Top 100)" o "#258,477 in Kindle Store"
+    for m in re.finditer(
+        r"#\s*([0-9,\.]+)\s+(?:in|en)\s+(?:Books|Kindle Store|Libros|Tienda Kindle)",
+        raw_text,
+        flags=re.IGNORECASE,
+    ):
+        num = _parse_int_clean(m.group(1))
+        if num and num >= 1:
+            bsr_matches.append(num)
+
+    # Deduplicar BSRs repetidos por el doble badge de Titans en la misma ficha
+    unique_bsrs = []
+    seen_bsr = set()
+    for b in bsr_matches:
+        if b not in seen_bsr:
+            seen_bsr.add(b)
+            unique_bsrs.append(b)
+
+    # 3. Independently published
+    ind_pub_header = re.search(r"Ind\.\s*Published\s+([0-9]+)", raw_text, flags=re.IGNORECASE)
+    if ind_pub_header:
+        ind_pub_count = int(ind_pub_header.group(1))
+    else:
+        ind_pub_count = len(
+            re.findall(r"Independently published|Publicación independiente", raw_text, flags=re.IGNORECASE)
+        )
+
+    # 4. Reseñas promedio (si Titans está en la parte superior)
+    avg_reviews = None
+    m_rev = re.search(r"Reviews\s+Average\s+([0-9,\.]+)", raw_text, flags=re.IGNORECASE)
+    if m_rev:
+        avg_reviews = _parse_int_clean(m_rev.group(1))
+
+    # 5. Precio promedio (si Titans está en la parte superior)
+    avg_price = None
+    m_price = re.search(r"Price\s+Average\s+\$?\s*([0-9]+(?:\.[0-9]+)?)", raw_text, flags=re.IGNORECASE)
+    if m_price:
+        try:
+            avg_price = float(m_price.group(1))
+        except ValueError:
+            avg_price = None
+
+    return {
+        "total_results": total_results,
+        "bsrs": sorted(unique_bsrs),
+        "ind_pub_count": ind_pub_count,
+        "avg_reviews": avg_reviews,
+        "avg_price": avg_price,
+    }
+
+
+def evaluate_golden_rule(
+    total_results: int | None,
+    bsrs: list[int],
+    ind_pub_count: int | None = None,
+    avg_reviews: float | None = None,
+    avg_price: float | None = None,
+    max_results: int = 2000,
+    min_books_under_100k: int = 3,
+    max_avg_reviews: int = 350,
+    min_price: float = 9.99,
+) -> dict:
+    """Evalúa un nicho según la Regla de Oro KDP y devuelve semáforo y checks."""
+    under_100k = [b for b in bsrs if b < 100_000]
+    under_50k = [b for b in bsrs if b < 50_000]
+    best_bsr = min(bsrs) if bsrs else None
+    avg_bsr = int(sum(bsrs) / len(bsrs)) if bsrs else None
+
+    checks = []
+
+    # Check 1: Demanda real (el más crítico)
+    pass_demand = len(under_100k) >= min_books_under_100k
+    checks.append(
+        {
+            "criterio": f"Demanda real (≥ {min_books_under_100k} libros con BSR < 100.000)",
+            "valor": f"{len(under_100k)} libros (<50k: {len(under_50k)})" + (f" | Mejor: #{best_bsr:,}" if best_bsr else ""),
+            "estado": "✅ CUMPLE" if pass_demand else "❌ NO CUMPLE",
+            "ok": pass_demand,
+            "critico": True,
+        }
+    )
+
+    # Check 2: Competencia en resultados totales
+    if total_results is not None:
+        pass_results = total_results <= max_results
+        checks.append(
+            {
+                "criterio": f"Competencia acotada (≤ {max_results:,} resultados)",
+                "valor": f"{total_results:,} resultados",
+                "estado": "✅ CUMPLE" if pass_results else "❌ SATURADO",
+                "ok": pass_results,
+                "critico": True,
+            }
+        )
+    else:
+        pass_results = None
+        checks.append(
+            {
+                "criterio": f"Competencia acotada (≤ {max_results:,} resultados)",
+                "valor": "No detectado (ingresalo manualmente si falta)",
+                "estado": "⚠️ SIN DATO",
+                "ok": True,
+                "critico": False,
+            }
+        )
+
+    # Check 3: Barrera de reseñas
+    if avg_reviews is not None:
+        pass_reviews = avg_reviews <= max_avg_reviews
+        checks.append(
+            {
+                "criterio": f"Reseñas accesibles (promedio ≤ {max_avg_reviews})",
+                "valor": f"{int(avg_reviews):,} reseñas promedio",
+                "estado": "✅ CUMPLE" if pass_reviews else "⚠️ ALTA BARRERA",
+                "ok": pass_reviews,
+                "critico": False,
+            }
+        )
+
+    # Check 4: Espacio para KDP independientes
+    if ind_pub_count is not None:
+        pass_ind = ind_pub_count >= 3
+        checks.append(
+            {
+                "criterio": "Presencia de KDP independientes (≥ 3 en página 1)",
+                "valor": f"{ind_pub_count} libros independientes",
+                "estado": "✅ CUMPLE" if pass_ind else "⚠️ DOMINAN EDITORIALES",
+                "ok": pass_ind,
+                "critico": False,
+            }
+        )
+
+    # Check 5: Margen de precio
+    if avg_price is not None:
+        pass_price = avg_price >= min_price
+        checks.append(
+            {
+                "criterio": f"Precio saludable (≥ USD {min_price:.2f})",
+                "valor": f"USD {avg_price:.2f}",
+                "estado": "✅ CUMPLE" if pass_price else "⚠️ MARGEN BAJO",
+                "ok": pass_price,
+                "critico": False,
+            }
+        )
+
+    # Semáforo final
+    if not pass_demand:
+        veredicto = "🔴 DESCARTADO — SIN TRACCIÓN SUFICIENTE"
+        resumen = (
+            f"Solo se encontraron {len(under_100k)} libros con BSR < 100.000 "
+            f"(se exigen al menos {min_books_under_100k}). El techo de ventas es demasiado bajo."
+        )
+        nivel = "error"
+    elif pass_results is False:
+        veredicto = "🔴 DESCARTADO — OCÉANO ROJO (MUCHA COMPETENCIA)"
+        resumen = (
+            f"Hay demanda ({len(under_100k)} libros < 100k), pero supera los {max_results:,} "
+            f"resultados ({total_results:,}). Usá esta keyword como semilla para buscar un sub-nicho."
+        )
+        nivel = "error"
+    else:
+        secondary_fails = [c for c in checks if not c["critico"] and not c["ok"]]
+        if not secondary_fails:
+            veredicto = "🟢 APROBADO — OCÉANO AZUL CON TRACCIÓN"
+            resumen = (
+                "Cumple la Regla de Oro: buena demanda comprobada, competencia acotada y "
+                "condiciones favorables para entrar con un libro nuevo."
+            )
+            nivel = "success"
+        else:
+            veredicto = "🟡 INTERESANTE CON CAUTELA — REVISAR DETALLES"
+            resumen = (
+                "Cumple demanda y cantidad de resultados, pero tiene alguna barrera secundaria "
+                "(reseñas altas, editoriales grandes o margen ajustado). Validá bien el ángulo diferenciador."
+            )
+            nivel = "warning"
+
+    return {
+        "veredicto": veredicto,
+        "resumen": resumen,
+        "nivel": nivel,
+        "checks": checks,
+        "under_100k": len(under_100k),
+        "under_50k": len(under_50k),
+        "best_bsr": best_bsr,
+        "avg_bsr": avg_bsr,
+    }
 
 
 def build_amazon_search_url(keyword: str, domain: str) -> str:
@@ -419,11 +688,12 @@ with st.sidebar:
 # ==============================================================================
 # PESTAÑAS PRINCIPALES
 # ==============================================================================
-tab1, tab2, tab3 = st.tabs(
+tab1, tab_val, tab2, tab3 = st.tabs(
     [
         "🔎 1. Minería Real Amazon Books",
-        "🌐 2. Espía en Vivo (Google Search)",
-        "🕵️ 3. Mini-Cerebro y Analizador CSV",
+        "🚦 2. Validador Regla de Oro",
+        "🌐 3. Espía en Vivo (Google Search)",
+        "🕵️ 4. Mini-Cerebro y Analizador CSV",
     ]
 )
 
@@ -504,8 +774,8 @@ TAREA:
    - "long_tail_keyword": frase exacta tomada de la lista real.
    - "traccion_estimada": "Alta" | "Media-Alta" | "Micro-Nicho".
    - "titulo_kdp": título claro que incluya la keyword principal de forma natural.
-   - "subtitulo_kdp": subtítulo persuasivo SEO (beneficio + formato + público).
-   - "backend_keywords_7": exactamente 7 casillas de backend keywords de KDP separadas por " | ", sin repetir palabras del título ni marcas, de máximo 50 caracteres por casilla.
+   - "subtitulo_kdp": subtítulo persuasivo SEO (beneficio + formato + público), SIN usar barras verticales "|" y SIN promesas médicas prohibidas en Amazon Ads (NO uses "reverse", "cure", "prevent" ni "treat"; usá términos seguros como "manage", "support", "balance", "practical guide").
+   - "backend_keywords_7": exactamente 7 casillas de backend keywords de KDP separadas por " | ". Cada casilla DEBE aprovechar entre 40 y 50 caracteres (sin superar 50), sin repetir palabras del título/subtítulo ni marcas registradas.
    - "angulo_psicologico": dolor o deseo principal que dispara la compra.
    - "formato_ideal": formato recomendado (ej. Workbook, Guía 30 días, Recetario, Logbook).
 
@@ -615,6 +885,197 @@ Devuelve ÚNICAMENTE un array JSON válido.
                     )
                 },
             )
+
+
+# ------------------------------------------------------------------------------
+# TAB 2 (NUEVA): VALIDADOR AUTOMÁTICO "REGLA DE ORO" (PÁGINA 1 / TITANS)
+# ------------------------------------------------------------------------------
+with tab_val:
+    st.subheader("🚦 Validador Automático 'Regla de Oro' (Página 1 de Amazon + Titans)")
+    st.write(
+        "Comprobá en 5 segundos si una keyword realmente pasa el filtro: **demanda real** "
+        "(≥ 3 libros con BSR < 100.000 en Página 1) + **competencia acotada** (≤ 2.000 resultados)."
+    )
+
+    with st.expander("⚙️ Ajustar umbrales de la Regla de Oro", expanded=False):
+        u1, u2, u3, u4 = st.columns(4)
+        with u1:
+            gr_max_results = st.number_input("Máx. resultados:", value=2000, step=250)
+        with u2:
+            gr_min_100k = st.number_input("Mín. libros BSR < 100k:", value=3, min_value=1, max_value=10)
+        with u3:
+            gr_max_reviews = st.number_input("Máx. reseñas promedio:", value=350, step=50)
+        with u4:
+            gr_min_price = st.number_input("Precio mínimo (USD):", value=9.99, step=1.0)
+
+    modo_val = st.radio(
+        "¿Cómo querés cargar los datos de la Página 1 de Amazon?",
+        [
+            "📋 Pegar Página 1 (Ctrl+A → Ctrl+C en Amazon con Titans abierto)",
+            "📂 Subir CSV de Titans ('Download 1st Page Data')",
+        ],
+        horizontal=True,
+    )
+
+    val_data = None
+
+    if "Pegar" in modo_val:
+        col_v1, col_v2 = st.columns([2, 1])
+        with col_v1:
+            kw_val_name = st.text_input(
+                "Keyword que estás validando (opcional, para tu referencia):",
+                placeholder="Ej. insulin resistance cookbook for two",
+            )
+        with col_v2:
+            manual_total_res = st.number_input(
+                "Total resultados (solo si no se detecta solo):",
+                min_value=0,
+                value=0,
+                help="Dejalo en 0 para que el script lo lea automáticamente del texto pegado.",
+            )
+
+        pasted_page = st.text_area(
+            "Pegá acá el contenido de la Página 1 de Amazon (Ctrl+A y Ctrl+C):",
+            height=200,
+            placeholder=(
+                "Abrí la keyword en Amazon Books con Titans Quick View cargado, "
+                "presioná Ctrl+A, luego Ctrl+C y pegalo directamente acá..."
+            ),
+        )
+
+        if st.button("🚦 Evaluar Keyword con Regla de Oro", type="primary"):
+            if not pasted_page.strip():
+                st.warning("Pegá primero el texto de la Página 1 de Amazon.")
+            else:
+                parsed = parse_amazon_page1_text(pasted_page)
+                if manual_total_res > 0:
+                    parsed["total_results"] = int(manual_total_res)
+                val_data = parsed
+    else:
+        col_c1, col_c2 = st.columns([2, 1])
+        with col_c1:
+            titans_csv = st.file_uploader(
+                "Subí el CSV descargado desde el botón 'Download 1st Page Data' de Titans:",
+                type=["csv", "xlsx"],
+                key="titans_p1_uploader",
+            )
+        with col_c2:
+            csv_total_res = st.number_input(
+                "Total de resultados que mostraba Titans arriba:",
+                min_value=0,
+                value=0,
+                help="El CSV de página 1 a veces no incluye el total de resultados de búsqueda; ingresalo acá si lo tenés.",
+            )
+
+        if titans_csv is not None:
+            try:
+                df_t = (
+                    pd.read_excel(titans_csv)
+                    if titans_csv.name.lower().endswith(".xlsx")
+                    else pd.read_csv(titans_csv)
+                )
+            except Exception as e:
+                st.error(f"No se pudo leer el archivo de Titans: {e}")
+                df_t = None
+
+            if df_t is not None and not df_t.empty:
+                t_cols = list(df_t.columns)
+
+                def _find_t_col(patterns: list[str]) -> str | None:
+                    for c in t_cols:
+                        if any(p in str(c).lower() for p in patterns):
+                            return c
+                    return None
+
+                bsr_col = _find_t_col(["bsr", "rank", "best seller"])
+                rev_col = _find_t_col(["review", "rating count"])
+                price_col = _find_t_col(["price", "precio"])
+                pub_col = _find_t_col(["publisher", "editorial", "ind"])
+
+                bsrs_list = []
+                if bsr_col:
+                    for v in df_t[bsr_col].dropna():
+                        n = _parse_int_clean(v)
+                        if n and n > 0:
+                            bsrs_list.append(n)
+
+                avg_rev_csv = None
+                if rev_col:
+                    rev_nums = pd.to_numeric(
+                        df_t[rev_col].astype(str).str.replace(r"[^0-9.]", "", regex=True),
+                        errors="coerce",
+                    ).dropna()
+                    if not rev_nums.empty:
+                        avg_rev_csv = float(rev_nums.mean())
+
+                avg_price_csv = None
+                if price_col:
+                    pr_nums = pd.to_numeric(
+                        df_t[price_col].astype(str).str.replace(r"[^0-9.]", "", regex=True),
+                        errors="coerce",
+                    ).dropna()
+                    if not pr_nums.empty:
+                        avg_price_csv = float(pr_nums.mean())
+
+                ind_cnt_csv = None
+                if pub_col:
+                    ind_cnt_csv = int(
+                        df_t[pub_col]
+                        .astype(str)
+                        .str.contains("independently", case=False, na=False)
+                        .sum()
+                    )
+
+                val_data = {
+                    "total_results": int(csv_total_res) if csv_total_res > 0 else None,
+                    "bsrs": sorted(bsrs_list),
+                    "ind_pub_count": ind_cnt_csv,
+                    "avg_reviews": avg_rev_csv,
+                    "avg_price": avg_price_csv,
+                }
+
+    if val_data is not None:
+        res = evaluate_golden_rule(
+            total_results=val_data["total_results"],
+            bsrs=val_data["bsrs"],
+            ind_pub_count=val_data["ind_pub_count"],
+            avg_reviews=val_data["avg_reviews"],
+            avg_price=val_data["avg_price"],
+            max_results=int(gr_max_results),
+            min_books_under_100k=int(gr_min_100k),
+            max_avg_reviews=int(gr_max_reviews),
+            min_price=float(gr_min_price),
+        )
+
+        if res["nivel"] == "success":
+            st.success(f"### {res['veredicto']}\n{res['resumen']}")
+        elif res["nivel"] == "warning":
+            st.warning(f"### {res['veredicto']}\n{res['resumen']}")
+        else:
+            st.error(f"### {res['veredicto']}\n{res['resumen']}")
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Resultados totales", f"{val_data['total_results']:,}" if val_data["total_results"] is not None else "N/D")
+        m2.metric("Libros BSR < 100.000", f"{res['under_100k']} (mín. {int(gr_min_100k)})")
+        m3.metric("Mejor BSR detectado", f"#{res['best_bsr']:,}" if res["best_bsr"] else "N/D")
+        m4.metric("BSR Promedio", f"#{res['avg_bsr']:,}" if res["avg_bsr"] else "N/D")
+
+        df_checks = pd.DataFrame(res["checks"])[["criterio", "valor", "estado"]]
+        st.dataframe(df_checks, hide_index=True, use_container_width=True)
+
+        if val_data["bsrs"]:
+            with st.expander(f"📋 Ver los {len(val_data['bsrs'])} BSRs detectados en Página 1 (ordenados de mejor a peor)"):
+                df_bsr_list = pd.DataFrame(
+                    [
+                        {
+                            "puesto": i + 1,
+                            "BSR": f"#{b:,}",
+                            "zona": "🔥 < 50k (Alta tracción)" if b < 50_000 else ("✅ < 100k (Tracción diaria)" if b < 100_000 else "⚪ > 100k"),
+                        }
+                        for i, b in enumerate(val_data["bsrs"])
+                    ]
+                )
+                st.dataframe(df_bsr_list, hide_index=True, use_container_width=True)
 
 
 # ------------------------------------------------------------------------------
