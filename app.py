@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import re
@@ -10,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from google import genai
 from google.genai import types
 import pandas as pd
+from PIL import Image
 import streamlit as st
 
 # ==============================================================================
@@ -35,6 +37,8 @@ for key in [
     "live_research_sources",
     "competitor_analysis_md",
     "csv_ai_strategy_md",
+    "seed_batch_text",
+    "vision_val_result",
 ]:
     if key not in st.session_state:
         st.session_state[key] = None
@@ -506,6 +510,90 @@ def evaluate_golden_rule(
     }
 
 
+def slice_long_screenshot(image_bytes: bytes, slice_height: int = 2200, overlap: int = 180) -> list[bytes]:
+    """Corta una captura larga en franjas nítidas con solapamiento para que Gemini Vision lea cada BSR."""
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    w, h = img.size
+
+    # Si el ancho es excesivo (>1600px), escalar proporcionalmente manteniendo nitidez
+    if w > 1600:
+        new_h = int(h * (1600 / w))
+        img = img.resize((1600, new_h), Image.Resampling.LANCZOS)
+        w, h = img.size
+
+    if h <= slice_height:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return [buf.getvalue()]
+
+    slices: list[bytes] = []
+    y = 0
+    step = max(400, slice_height - overlap)
+    while y < h:
+        y_end = min(h, y + slice_height)
+        crop = img.crop((0, y, w, y_end))
+        buf = io.BytesIO()
+        crop.save(buf, format="PNG")
+        slices.append(buf.getvalue())
+        if y_end >= h:
+            break
+        y += step
+    return slices
+
+
+def analyze_titans_screenshots_with_gemini(
+    files_bytes: list[bytes],
+    api_key: str,
+    model_name: str,
+) -> dict:
+    """Envía franjas de alta resolución a Gemini Vision para extraer métricas exactas de Titans y BSRs."""
+    all_parts = []
+    for raw_bytes in files_bytes:
+        for sl in slice_long_screenshot(raw_bytes):
+            all_parts.append(types.Part.from_bytes(data=sl, mime_type="image/png"))
+
+    prompt_vision = """
+Analiza estas capturas de pantalla de la Página 1 de resultados de Amazon Books con la extensión Titans Quick View activa.
+Algunas franjas tienen un pequeño solapamiento vertical para no cortar libros: NO cuentes libros duplicados si aparecen en dos franjas seguidas.
+
+Extrae con máxima precisión los números visibles:
+1. "total_results": número entero de resultados totales (en la barra superior de Titans "Total Results" o arriba a la izquierda "1-16 of X results"). Si no se ve, null.
+2. "avg_reviews": promedio de reseñas de la barra superior de Titans ("Reviews -> Average"). Si no se ve, null.
+3. "avg_price": precio promedio numérico de la barra superior de Titans ("Price -> Average"). Si no se ve, null.
+4. "ind_pub_count": cantidad de libros publicados independientemente ("Ind. Published" en barra superior de Titans, o contando "Independently published" en las fichas). Si no se ve, null.
+5. "books_bsr": lista de números enteros con el BSR principal en Books / Kindle Store de CADA libro listado en la página (ej. "#125,805 in Books" o "Books #125,805"). NO incluyas rankings de subcategorías pequeñas (ej. "#15 in Diabetic Cooking"). Un solo BSR por libro.
+6. "titles": lista con los títulos/subtítulos visibles de los libros listados (máx. 20).
+
+Devuelve ÚNICAMENTE un objeto JSON válido con exactamente esas 6 claves.
+"""
+    all_parts.append(prompt_vision)
+
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(api_version="v1beta"),
+    )
+    resp = client.models.generate_content(
+        model=model_name,
+        contents=all_parts,
+        config=types.GenerateContentConfig(
+            temperature=0.1,
+            response_mime_type="application/json",
+        ),
+    )
+    data = parse_json_response(resp.text)
+    bsrs_clean = sorted(
+        [int(b) for b in (data.get("books_bsr") or []) if isinstance(b, (int, float)) and b > 0]
+    )
+    return {
+        "total_results": int(data["total_results"]) if data.get("total_results") is not None else None,
+        "avg_reviews": float(data["avg_reviews"]) if data.get("avg_reviews") is not None else None,
+        "avg_price": float(data["avg_price"]) if data.get("avg_price") is not None else None,
+        "ind_pub_count": int(data["ind_pub_count"]) if data.get("ind_pub_count") is not None else None,
+        "bsrs": bsrs_clean,
+        "titles": [str(t).strip() for t in (data.get("titles") or []) if str(t).strip()],
+    }
+
+
 def build_amazon_search_url(keyword: str, domain: str) -> str:
     q = urllib.parse.quote_plus(str(keyword).strip())
     return f"https://www.{domain}/s?k={q}&i=stripbooks"
@@ -703,60 +791,164 @@ tab1, tab_val, tab2, tab3 = st.tabs(
 with tab1:
     st.subheader("🔎 Minería de Búsquedas Reales en Amazon Books (`stripbooks`)")
     st.write(
-        "Primero extrae frases que los compradores **realmente escriben hoy** en el "
-        "buscador de Amazon Books y luego usa Gemini para filtrar ruido, detectar "
-        "oportunidades de alta intención y armar los metadatos KDP."
+        "Extrae frases que los compradores **realmente escriben hoy** en Amazon Books "
+        "(con 1 semilla o en **lote de varias semillas**) y usa Gemini para detectar "
+        "los mejores ángulos y armar los metadatos KDP."
     )
+
+    modo_semillas = st.radio(
+        "Modo de entrada de semillas:",
+        [
+            "🎯 1 Semilla (usa el Macro-Nicho de la barra lateral)",
+            "🚀 Lote Multi-Semilla (barrer 5–15 nichos en una sola corrida)",
+        ],
+        horizontal=True,
+    )
+
+    seeds_to_mine: list[str] = []
+    if "1 Semilla" in modo_semillas:
+        if macro_nicho.strip():
+            seeds_to_mine = [macro_nicho.strip()]
+    else:
+        col_s1, col_s2 = st.columns([3, 1])
+        with col_s2:
+            st.markdown("<br>", unsafe_allow_html=True)
+            if st.button("✨ Sugerir 10 Semillas Rentables", use_container_width=True):
+                with st.spinner("🧠 Generando 10 semillas cortas para Amazon Books..."):
+                    try:
+                        client = genai.Client(
+                            api_key=api_key_gemini,
+                            http_options=types.HttpOptions(api_version="v1beta"),
+                        )
+                        prompt_seeds = f"""
+Actúa como un investigador de nichos de Amazon KDP.
+Genera exactamente 10 palabras semilla cortas (1 a 3 palabras máximo cada una) en {market_cfg['idioma']} relacionadas o adyacentes al tema "{macro_nicho}" que tengan alto potencial para libros de no ficción, guías prácticas, workbooks o recetarios en {market_cfg['contexto']}.
+Audiencia preferente: {audiencia_objetivo}.
+Devuelve ÚNICAMENTE un array JSON de 10 strings cortos (ej. ["cortisol detox", "fatty liver", ...]).
+"""
+                        r_seeds = client.models.generate_content(
+                            model=modelo_seleccionado,
+                            contents=prompt_seeds,
+                            config=types.GenerateContentConfig(
+                                temperature=0.6,
+                                response_mime_type="application/json",
+                            ),
+                        )
+                        seed_list = parse_json_response(r_seeds.text)
+                        if isinstance(seed_list, list):
+                            st.session_state.seed_batch_text = "\n".join(
+                                str(s).strip() for s in seed_list if str(s).strip()
+                            )
+                    except Exception as e:
+                        st.error(f"No se pudieron sugerir semillas: {e}")
+
+        default_batch = (
+            st.session_state.seed_batch_text
+            if st.session_state.seed_batch_text
+            else (
+                "insulin resistance\nperimenopause\ncortisol detox\nfatty liver\nvagus nerve"
+                if market_cfg["lang_code"] == "en"
+                else "resistencia a la insulina\nperimenopausia\nhigado graso\ncortisol alto\nnervio vago"
+            )
+        )
+        with col_s1:
+            batch_input = st.text_area(
+                "Semillas a minar (una por línea, idealmente de 1 a 3 palabras):",
+                value=default_batch,
+                height=130,
+            )
+            st.session_state.seed_batch_text = batch_input
+        seeds_to_mine = [ln.strip() for ln in batch_input.splitlines() if ln.strip()]
 
     col_a, col_b, col_c = st.columns([2, 1, 1])
     with col_a:
         modo_barrido = st.radio(
             "Profundidad del barrido en Amazon:",
             [
-                "⚡ Rápido (Modificadores de compra, ~2-4 seg)",
-                "🔬 Profundo (Modificadores + Barrido A-Z, ~6-10 seg)",
+                "⚡ Rápido (Modificadores de compra, ~2-4 seg/semilla)",
+                "🔬 Profundo (Modificadores + Barrido A-Z, ~6-10 seg/semilla)",
             ],
             horizontal=True,
         )
     with col_b:
-        cantidad = st.slider("Cantidad de oportunidades top", 5, 20, 10)
+        cantidad = st.slider("Oportunidades top a generar", 5, 25, 12)
     with col_c:
-        min_words_filter = st.slider("Mínimo palabras (long-tail)", 2, 5, 3)
+        min_words_filter = st.slider("Mínimo palabras (long-tail)", 2, 6, 3)
 
     if st.button("🚀 Minar Amazon Real + Generar Estrategia", type="primary"):
-        deep_az = "Profundo" in modo_barrido
-        with st.spinner(
-            f"📡 Consultando autocompletado real de {market_cfg['domain']} (Books)..."
-        ):
-            df_raw = mine_amazon_books_keywords(
-                seed=macro_nicho,
-                market_cfg=market_cfg,
-                deep_az=deep_az,
-            )
+        if not seeds_to_mine:
+            st.warning("Ingresá al menos una semilla válida.")
+        else:
+            deep_az = "Profundo" in modo_barrido
+            frames = []
+            prog = st.progress(0, text="📡 Iniciando minería en Amazon Books...")
+            for idx_s, s_term in enumerate(seeds_to_mine):
+                prog.progress(
+                    (idx_s + 1) / len(seeds_to_mine),
+                    text=f"📡 Minando '{s_term}' ({idx_s + 1}/{len(seeds_to_mine)}) en {market_cfg['domain']}...",
+                )
+                df_part = mine_amazon_books_keywords(
+                    seed=s_term,
+                    market_cfg=market_cfg,
+                    deep_az=deep_az,
+                )
+                if not df_part.empty:
+                    df_part["semilla"] = s_term
+                    frames.append(df_part)
+            prog.empty()
+
+            if not frames:
+                df_raw = pd.DataFrame()
+            else:
+                df_raw = (
+                    pd.concat(frames, ignore_index=True)
+                    .groupby("keyword_real", as_index=False)
+                    .agg(
+                        {
+                            "puntaje_traccion": "sum",
+                            "apariciones": "sum",
+                            "mejor_posicion": "min",
+                            "palabras": "first",
+                            "origen_ejemplo": "first",
+                            "semilla": lambda x: ", ".join(dict.fromkeys(x)),
+                            "link_amazon": "first",
+                        }
+                    )
+                    .sort_values(
+                        by=["puntaje_traccion", "apariciones", "mejor_posicion"],
+                        ascending=[False, False, True],
+                    )
+                    .reset_index(drop=True)
+                )
+
             st.session_state.df_raw_suggestions = df_raw
 
-        if df_raw.empty:
-            st.error(
-                "No se recibieron sugerencias de Amazon para esa semilla. "
-                "Probá con un término más corto o revisá tu conexión a internet."
-            )
-        else:
-            df_filtered_raw = df_raw[df_raw["palabras"] >= min_words_filter].copy()
-            if df_filtered_raw.empty:
-                df_filtered_raw = df_raw.copy()
+            if df_raw.empty:
+                st.error(
+                    "No se recibieron sugerencias de Amazon. "
+                    "Probá con semillas más cortas o revisá la conexión."
+                )
+            else:
+                df_filtered_raw = df_raw[df_raw["palabras"] >= min_words_filter].copy()
+                if df_filtered_raw.empty:
+                    df_filtered_raw = df_raw.copy()
 
-            top_candidates = df_filtered_raw.head(140)[
-                ["keyword_real", "puntaje_traccion", "apariciones", "mejor_posicion"]
-            ].to_dict(orient="records")
+                top_candidates = df_filtered_raw.head(180)[
+                    ["keyword_real", "puntaje_traccion", "apariciones", "mejor_posicion", "semilla"]
+                ].to_dict(orient="records")
 
-            with st.spinner(
-                f"🧠 Analizando {len(top_candidates)} búsquedas reales con {modelo_seleccionado}..."
-            ):
-                try:
-                    client = genai.Client(api_key=api_key_gemini, http_options=types.HttpOptions(api_version="v1beta"))
-                    prompt = f"""
+                with st.spinner(
+                    f"🧠 Analizando {len(top_candidates)} búsquedas reales con {modelo_seleccionado}..."
+                ):
+                    try:
+                        client = genai.Client(
+                            api_key=api_key_gemini,
+                            http_options=types.HttpOptions(api_version="v1beta"),
+                        )
+                        semillas_resumen = ", ".join(seeds_to_mine)
+                        prompt = f"""
 Actúa como un estratega senior de Amazon KDP orientado a datos reales.
-Acabamos de extraer del autocompletado REAL de {market_cfg['contexto']} (departamento Books) la siguiente lista de búsquedas reales de compradores para el macro-nicho "{macro_nicho}":
+Acabamos de extraer del autocompletado REAL de {market_cfg['contexto']} (departamento Books) la siguiente lista de búsquedas reales de compradores para las semillas [{semillas_resumen}]:
 
 {json.dumps(top_candidates, ensure_ascii=False)}
 
@@ -766,7 +958,7 @@ Preferencias del editor:
 - Idioma OBLIGATORIO de los valores del JSON: {market_cfg['idioma']}
 
 TAREA:
-1. Selecciona las {cantidad} MEJORES oportunidades de compra real (alta intención comercial, nicho específico y buena probabilidad de baja competencia).
+1. Selecciona las {cantidad} MEJORES oportunidades de compra real (alta intención comercial, nicho específico y buena probabilidad de baja competencia), diversificando entre las semillas si hay varias.
 2. REGLA DE ORO: El campo "long_tail_keyword" DEBE ser una frase copiada EXACTAMENTE de la lista real entregada arriba (no inventes frases nuevas fuera de esa lista).
 3. Descarta nombres de autores famosos, marcas registradas/copyright, libros específicos existentes o búsquedas sin intención de compra de un libro.
 4. Prioriza frases con buen puntaje_traccion pero que reflejen un ángulo claro (audiencia, formato, problema concreto o plan accionable).
@@ -781,50 +973,48 @@ TAREA:
 
 Devuelve ÚNICAMENTE un array JSON válido.
 """
-                    response = client.models.generate_content(
-                        model=modelo_seleccionado,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            temperature=0.4,
-                            response_mime_type="application/json",
-                        ),
-                    )
-                    datos = parse_json_response(response.text)
-                    df_ideas = pd.DataFrame(datos)
+                        response = client.models.generate_content(
+                            model=modelo_seleccionado,
+                            contents=prompt,
+                            config=types.GenerateContentConfig(
+                                temperature=0.4,
+                                response_mime_type="application/json",
+                            ),
+                        )
+                        datos = parse_json_response(response.text)
+                        df_ideas = pd.DataFrame(datos)
 
-                    # Enriquecer con puntaje real de Amazon y link directo 1-clic
-                    score_lookup = df_raw.set_index("keyword_real")["puntaje_traccion"].to_dict()
-                    df_ideas["puntaje_amazon"] = (
-                        df_ideas["long_tail_keyword"]
-                        .str.lower()
-                        .str.strip()
-                        .map(score_lookup)
-                        .fillna(0)
-                        .astype(int)
-                    )
-                    df_ideas["validar_amazon"] = df_ideas["long_tail_keyword"].apply(
-                        lambda k: build_amazon_search_url(k, market_cfg["domain"])
-                    )
-                    # Ordenar columnas para lectura cómoda
-                    cols_order = [
-                        "long_tail_keyword",
-                        "validar_amazon",
-                        "puntaje_amazon",
-                        "traccion_estimada",
-                        "titulo_kdp",
-                        "subtitulo_kdp",
-                        "backend_keywords_7",
-                        "angulo_psicologico",
-                        "formato_ideal",
-                    ]
-                    cols_final = [c for c in cols_order if c in df_ideas.columns]
-                    st.session_state.df_ideas = df_ideas[cols_final]
-                    st.success(
-                        f"Listo: se minaron {len(df_raw)} búsquedas reales de Amazon Books "
-                        f"y se seleccionaron las {len(df_ideas)} mejores oportunidades."
-                    )
-                except Exception as e:
-                    st.error(f"Error al procesar con Gemini: {e}")
+                        score_lookup = df_raw.set_index("keyword_real")["puntaje_traccion"].to_dict()
+                        df_ideas["puntaje_amazon"] = (
+                            df_ideas["long_tail_keyword"]
+                            .str.lower()
+                            .str.strip()
+                            .map(score_lookup)
+                            .fillna(0)
+                            .astype(int)
+                        )
+                        df_ideas["validar_amazon"] = df_ideas["long_tail_keyword"].apply(
+                            lambda k: build_amazon_search_url(k, market_cfg["domain"])
+                        )
+                        cols_order = [
+                            "long_tail_keyword",
+                            "validar_amazon",
+                            "puntaje_amazon",
+                            "traccion_estimada",
+                            "titulo_kdp",
+                            "subtitulo_kdp",
+                            "backend_keywords_7",
+                            "angulo_psicologico",
+                            "formato_ideal",
+                        ]
+                        cols_final = [c for c in cols_order if c in df_ideas.columns]
+                        st.session_state.df_ideas = df_ideas[cols_final]
+                        st.success(
+                            f"Listo: se minaron {len(df_raw)} búsquedas reales en {len(seeds_to_mine)} "
+                            f"semilla(s) y se seleccionaron las {len(df_ideas)} mejores oportunidades."
+                        )
+                    except Exception as e:
+                        st.error(f"Error al procesar con Gemini: {e}")
 
     if st.session_state.df_ideas is not None:
         st.markdown("### 🎯 Oportunidades Seleccionadas (Basadas en Búsquedas Reales)")
@@ -893,7 +1083,7 @@ Devuelve ÚNICAMENTE un array JSON válido.
 with tab_val:
     st.subheader("🚦 Validador Automático 'Regla de Oro' (Página 1 de Amazon + Titans)")
     st.write(
-        "Comprobá en 5 segundos si una keyword realmente pasa el filtro: **demanda real** "
+        "Comprobá en segundos si una keyword realmente pasa el filtro: **demanda real** "
         "(≥ 3 libros con BSR < 100.000 en Página 1) + **competencia acotada** (≤ 2.000 resultados)."
     )
 
@@ -911,128 +1101,66 @@ with tab_val:
     modo_val = st.radio(
         "¿Cómo querés cargar los datos de la Página 1 de Amazon?",
         [
-            "📋 Pegar Página 1 (Ctrl+A → Ctrl+C en Amazon con Titans abierto)",
-            "📂 Subir CSV de Titans ('Download 1st Page Data')",
+            "📸 Subir Captura de Pantalla de Página 1 (corte automático HD + Gemini Vision)",
+            "⚡ Carga Rápida Manual (5 datos de la barra violeta de Titans)",
         ],
         horizontal=True,
     )
 
     val_data = None
 
-    if "Pegar" in modo_val:
-        col_v1, col_v2 = st.columns([2, 1])
-        with col_v1:
-            kw_val_name = st.text_input(
-                "Keyword que estás validando (opcional, para tu referencia):",
-                placeholder="Ej. insulin resistance cookbook for two",
-            )
-        with col_v2:
-            manual_total_res = st.number_input(
-                "Total resultados (solo si no se detecta solo):",
-                min_value=0,
-                value=0,
-                help="Dejalo en 0 para que el script lo lea automáticamente del texto pegado.",
-            )
-
-        pasted_page = st.text_area(
-            "Pegá acá el contenido de la Página 1 de Amazon (Ctrl+A y Ctrl+C):",
-            height=200,
-            placeholder=(
-                "Abrí la keyword en Amazon Books con Titans Quick View cargado, "
-                "presioná Ctrl+A, luego Ctrl+C y pegalo directamente acá..."
-            ),
+    if "Captura" in modo_val:
+        st.caption(
+            "Arrastrá la captura completa de la Página 1 de Amazon (o varias capturas parciales juntas). "
+            "Si la imagen es muy larga, el script la corta automáticamente en franjas HD para leer cada BSR."
+        )
+        uploaded_imgs = st.file_uploader(
+            "Subí tu(s) captura(s) de Página 1 con Titans Quick View visible:",
+            type=["png", "jpg", "jpeg", "webp"],
+            accept_multiple_files=True,
+            key="titans_screenshot_uploader",
         )
 
-        if st.button("🚦 Evaluar Keyword con Regla de Oro", type="primary"):
-            if not pasted_page.strip():
-                st.warning("Pegá primero el texto de la Página 1 de Amazon.")
-            else:
-                parsed = parse_amazon_page1_text(pasted_page)
-                if manual_total_res > 0:
-                    parsed["total_results"] = int(manual_total_res)
-                val_data = parsed
+        if uploaded_imgs:
+            if st.button("🚦 Analizar Captura(s) con Regla de Oro", type="primary"):
+                with st.spinner("🔍 Cortando captura en franjas HD y leyendo BSRs con Gemini Vision..."):
+                    try:
+                        img_bytes_list = [f.getvalue() for f in uploaded_imgs]
+                        st.session_state.vision_val_result = analyze_titans_screenshots_with_gemini(
+                            files_bytes=img_bytes_list,
+                            api_key=api_key_gemini,
+                            model_name=modelo_seleccionado,
+                        )
+                    except Exception as e:
+                        st.error(f"Error al analizar la captura con Gemini Vision: {e}")
+
+        if st.session_state.vision_val_result is not None:
+            val_data = st.session_state.vision_val_result
     else:
-        col_c1, col_c2 = st.columns([2, 1])
-        with col_c1:
-            titans_csv = st.file_uploader(
-                "Subí el CSV descargado desde el botón 'Download 1st Page Data' de Titans:",
-                type=["csv", "xlsx"],
-                key="titans_p1_uploader",
+        st.caption("Copiá los números que ves en la barra violeta superior de Titans Quick View:")
+        c_m1, c_m2, c_m3 = st.columns(3)
+        with c_m1:
+            man_res = st.number_input("Total Results:", min_value=0, value=814, step=50)
+            man_ind = st.number_input("Ind. Published:", min_value=0, max_value=20, value=6)
+        with c_m2:
+            man_cnt_100k = st.number_input("Cuántos libros tienen BSR < 100.000:", min_value=0, max_value=20, value=0)
+            man_best_bsr = st.number_input("Mejor BSR (Low):", min_value=1, value=125805, step=5000)
+        with c_m3:
+            man_rev = st.number_input("Reviews Average:", min_value=0, value=415, step=20)
+            man_price = st.number_input("Price Average (USD):", min_value=0.0, value=14.55, step=0.5)
+
+        if st.button("🚦 Evaluar Datos Manuales", type="primary"):
+            synthetic_bsrs = [int(man_best_bsr)] if man_cnt_100k == 0 else (
+                [int(man_best_bsr)] + [75000] * max(0, int(man_cnt_100k) - 1)
             )
-        with col_c2:
-            csv_total_res = st.number_input(
-                "Total de resultados que mostraba Titans arriba:",
-                min_value=0,
-                value=0,
-                help="El CSV de página 1 a veces no incluye el total de resultados de búsqueda; ingresalo acá si lo tenés.",
-            )
-
-        if titans_csv is not None:
-            try:
-                df_t = (
-                    pd.read_excel(titans_csv)
-                    if titans_csv.name.lower().endswith(".xlsx")
-                    else pd.read_csv(titans_csv)
-                )
-            except Exception as e:
-                st.error(f"No se pudo leer el archivo de Titans: {e}")
-                df_t = None
-
-            if df_t is not None and not df_t.empty:
-                t_cols = list(df_t.columns)
-
-                def _find_t_col(patterns: list[str]) -> str | None:
-                    for c in t_cols:
-                        if any(p in str(c).lower() for p in patterns):
-                            return c
-                    return None
-
-                bsr_col = _find_t_col(["bsr", "rank", "best seller"])
-                rev_col = _find_t_col(["review", "rating count"])
-                price_col = _find_t_col(["price", "precio"])
-                pub_col = _find_t_col(["publisher", "editorial", "ind"])
-
-                bsrs_list = []
-                if bsr_col:
-                    for v in df_t[bsr_col].dropna():
-                        n = _parse_int_clean(v)
-                        if n and n > 0:
-                            bsrs_list.append(n)
-
-                avg_rev_csv = None
-                if rev_col:
-                    rev_nums = pd.to_numeric(
-                        df_t[rev_col].astype(str).str.replace(r"[^0-9.]", "", regex=True),
-                        errors="coerce",
-                    ).dropna()
-                    if not rev_nums.empty:
-                        avg_rev_csv = float(rev_nums.mean())
-
-                avg_price_csv = None
-                if price_col:
-                    pr_nums = pd.to_numeric(
-                        df_t[price_col].astype(str).str.replace(r"[^0-9.]", "", regex=True),
-                        errors="coerce",
-                    ).dropna()
-                    if not pr_nums.empty:
-                        avg_price_csv = float(pr_nums.mean())
-
-                ind_cnt_csv = None
-                if pub_col:
-                    ind_cnt_csv = int(
-                        df_t[pub_col]
-                        .astype(str)
-                        .str.contains("independently", case=False, na=False)
-                        .sum()
-                    )
-
-                val_data = {
-                    "total_results": int(csv_total_res) if csv_total_res > 0 else None,
-                    "bsrs": sorted(bsrs_list),
-                    "ind_pub_count": ind_cnt_csv,
-                    "avg_reviews": avg_rev_csv,
-                    "avg_price": avg_price_csv,
-                }
+            val_data = {
+                "total_results": int(man_res),
+                "bsrs": synthetic_bsrs,
+                "ind_pub_count": int(man_ind),
+                "avg_reviews": float(man_rev),
+                "avg_price": float(man_price),
+                "titles": [],
+            }
 
     if val_data is not None:
         res = evaluate_golden_rule(
@@ -1076,6 +1204,10 @@ with tab_val:
                     ]
                 )
                 st.dataframe(df_bsr_list, hide_index=True, use_container_width=True)
+
+        if val_data.get("titles"):
+            with st.expander(f"📚 Títulos detectados en la captura ({len(val_data['titles'])}) — listos para copiar al Mini-Cerebro"):
+                st.code("\n".join(val_data["titles"]), language=None)
 
 
 # ------------------------------------------------------------------------------
@@ -1176,15 +1308,40 @@ with tab3:
     with subtab_a:
         st.subheader("🧠 Mini-Cerebro Casero: Frecuencia de Keywords y Análisis de Competidores")
         st.write(
-            "Copiá y pegá los **títulos y subtítulos** de los 8–15 libros con mejor BSR "
-            "de la página 1 de Amazon (uno por línea). Python calcula automáticamente las "
-            "frases clave que más se repiten entre ganadores (estilo *Word Frequency* de Cerebro)."
+            "Subí directamente el archivo **`amazon_analysis.xlsx`** que descarga Titans Quick View "
+            "(botón *Download 1st Page Data*) o pegá manualmente los títulos y subtítulos de los libros "
+            "ganadores. Python calcula las frases clave que más se repiten (estilo *Word Frequency* de Cerebro)."
         )
+
+        titans_excel_mc = st.file_uploader(
+            "📂 Subir Excel/CSV de Titans ('amazon_analysis.xlsx') — opcional:",
+            type=["xlsx", "csv"],
+            key="minicerebro_titans_upload",
+        )
+        titulos_desde_archivo = ""
+        if titans_excel_mc is not None:
+            try:
+                if titans_excel_mc.name.lower().endswith(".xlsx"):
+                    df_mc = pd.read_excel(titans_excel_mc)
+                else:
+                    df_mc = pd.read_csv(titans_excel_mc)
+                title_col = next(
+                    (c for c in df_mc.columns if "title" in str(c).lower() or "título" in str(c).lower()),
+                    df_mc.columns[0],
+                )
+                titulos_list = [str(t).strip() for t in df_mc[title_col].dropna() if str(t).strip()]
+                titulos_desde_archivo = "\n".join(titulos_list)
+                st.success(f"✅ Cargados **{len(titulos_list)} títulos** desde `{titans_excel_mc.name}`.")
+            except ImportError:
+                st.error("Falta `openpyxl` en tu `requirements.txt` para leer archivos `.xlsx`. Agregalo y reiniciá la app.")
+            except Exception as e:
+                st.error(f"No se pudo leer el archivo: {e}")
 
         col_in1, col_in2 = st.columns(2)
         with col_in1:
             titulos_pegados = st.text_area(
                 "Títulos y subtítulos de competidores ganadores (uno por línea):",
+                value=titulos_desde_archivo,
                 height=220,
                 placeholder=(
                     "The Insulin Resistance Diet Plan & Cookbook: Lose Weight, Manage PCOS...\n"
